@@ -1338,7 +1338,8 @@ class Panel(ScreenPanel, MmuMixin):
         # Old filament in extruder: an unknown color is empty, drawn in the default grey.
         # The fragment was reported as filament_remaining before Happy Hare v4.3
         has_residual = bool(mmu.get("filament_cut_fragment", mmu.get("filament_remaining")))
-        residual_filament_color = mmu.get("filament_remaining_color") or NO_FILAMENT_COLOR.lstrip("#")
+        unknown_color = NO_FILAMENT_COLOR.lstrip("#")
+        residual_filament_color = mmu.get("filament_remaining_color") or unknown_color
 
         unit = self.get_mmu_unit(gate)
         cs = None

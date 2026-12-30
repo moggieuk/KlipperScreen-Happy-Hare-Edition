@@ -1,0 +1,41 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+
+reviews:
+  profile: chill
+  poem: false
+  in_progress_fortune: false
+  suggested_labels: false
+  suggested_reviewers: false
+  auto_review:
+    drafts: false
+    # master is the default branch and is always reviewed
+    base_branches:
+      - "^development$"
+    # Contributor PRs only. Comment "@coderabbitai review" to review any other PR
+    ignore_usernames:
+      - moggieuk
+      - "dependabot[bot]"
+      - dependabot
+  pre_merge_checks:
+    title:
+      mode: "off"
+    docstrings:
+      mode: "off"
+  path_instructions:
+    - path: "panels/mmu_*.py"
+      instructions: >-
+        These panels are the Happy Hare additions to KlipperScreen. They read
+        the mmu printer object published by the Happy Hare Klipper plugin, so
+        flag any use of a status field or gcode command that may not exist on
+        older Happy Hare versions, and anything that blocks the GTK main loop.
+    - path: "**"
+      instructions: >-
+        This repository is a fork of KlipperScreen/KlipperScreen. Outside
+        panels/mmu_*.py and happy_hare/, flag changes that diverge from
+        upstream more than the change needs, since they make upstream merges
+        harder.
+
+issue_enrichment:
+  planning:
+    enabled: false

@@ -6,7 +6,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from datetime import datetime
 
-from gi.repository import Gtk, Pango
+from gi.repository import GLib, Gtk, Pango
 
 from ks_includes.KlippyGtk import find_widget
 from ks_includes.screen_panel import ScreenPanel
@@ -20,6 +20,12 @@ def format_label(widget):
         label.set_line_wrap(True)
         label.set_ellipsize(Pango.EllipsizeMode.END)
         label.set_lines(3)
+
+
+def strip_gcodes_root(path):
+    """Return path relative to the gcodes root, or unchanged if it is not under it."""
+    root = "gcodes/"
+    return path[len(root) :] if path.startswith(root) else path
 
 
 class Panel(ScreenPanel):
@@ -145,7 +151,7 @@ class Panel(ScreenPanel):
             basename, ext = os.path.splitext(name)
             if ext not in {".gcode", ".gco", ".g"}:
                 return None
-            path = f"{self.cur_directory}/{name}".replace("gcodes/", "")
+            path = strip_gcodes_root(f"{self.cur_directory}/{name}")
         else:
             logging.error(f"Unknown item {item}")
             return None
@@ -177,7 +183,7 @@ class Panel(ScreenPanel):
                 hexpand=True, halign=Gtk.Align.START, ellipsize=Pango.EllipsizeMode.END
             )
             itemname.get_style_context().add_class("print-filename")
-            itemname.set_markup(f"<big><b>{basename}</b></big>")
+            itemname.set_markup(f"<big><b>{GLib.markup_escape_text(basename)}</b></big>")
             icon = Gtk.Button()
             row = Gtk.Grid(hexpand=True, vexpand=False, valign=Gtk.Align.CENTER)
             row.get_style_context().add_class("frame-item")
@@ -259,14 +265,20 @@ class Panel(ScreenPanel):
         logging.debug(f"Sending delete_file {filepath}")
         params = {"path": f"{filepath}"}
         self._screen._confirm_send_action(
-            None, _("Delete File?") + "\n\n" + filepath, "server.files.delete_file", params
+            None,
+            _("Delete File?") + "\n\n" + GLib.markup_escape_text(filepath),
+            "server.files.delete_file",
+            params,
         )
 
     def confirm_delete_directory(self, widget, dirpath):
         logging.debug(f"Sending delete_directory {dirpath}")
         params = {"path": f"{dirpath}", "force": True}
         self._screen._confirm_send_action(
-            None, _("Delete Directory?") + "\n\n" + dirpath, "server.files.delete_directory", params
+            None,
+            _("Delete Directory?") + "\n\n" + GLib.markup_escape_text(dirpath),
+            "server.files.delete_directory",
+            params,
         )
 
     def back(self):
@@ -356,7 +368,7 @@ class Panel(ScreenPanel):
             wrap_mode=Pango.WrapMode.WORD_CHAR,
             ellipsize=Pango.EllipsizeMode.END,
         )
-        label.set_markup(f"<b>{filename}</b>")
+        label.set_markup(f"<b>{GLib.markup_escape_text(filename)}</b>")
 
         main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
         main_box.pack_start(label, False, False, 0)
@@ -376,12 +388,19 @@ class Panel(ScreenPanel):
             height = self._screen.height - self._gtk.dialog_buttons_height - self._gtk.font_size * 6
 
         info_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
+        fileinfo_data = self._screen.files.get_file_info(filename)
+        fileinfo_text = self.get_file_info_extended(fileinfo_data)
         fileinfo = Gtk.Label(
-            label=self.get_file_info_extended(filename),
+            label=fileinfo_text,
             use_markup=True,
             ellipsize=Pango.EllipsizeMode.END,
         )
         info_box.pack_start(fileinfo, True, True, 0)
+
+        if "job_id" in fileinfo_data:
+            self._screen._ws.api.get_single_job_history(
+                fileinfo_data["job_id"], self.set_last_duration, fileinfo, fileinfo_text
+            )
 
         inside_box.pack_start(info_box, True, True, 0)
         main_box.pack_start(inside_box, True, True, 0)
@@ -432,9 +451,17 @@ class Panel(ScreenPanel):
             info += self.get_file_info(path)
         return info
 
+    @staticmethod
+    def escape_metadata(fileinfo):
+        """Return the metadata of a file with its texts escaped, to use them in markup."""
+        return {
+            key: GLib.markup_escape_text(value) if isinstance(value, str) else value
+            for key, value in fileinfo.items()
+        }
+
     def get_file_info(self, path):
         info = ""
-        fileinfo = self._screen.files.get_file_info(path)
+        fileinfo = self.escape_metadata(self._screen.files.get_file_info(path))
         if "layer_height" in fileinfo:
             info += _("Layer Height") + f": <b>{fileinfo['layer_height']}</b> " + _("mm") + "\n"
         if "filament_type" in fileinfo:
@@ -445,9 +472,9 @@ class Panel(ScreenPanel):
             info += _("Estimated Time") + f": <b>{self.format_time(fileinfo['estimated_time'])}</b>"
         return info
 
-    def get_file_info_extended(self, filename):
-        fileinfo = self._screen.files.get_file_info(filename)
+    def get_file_info_extended(self, fileinfo):
         info = ""
+        fileinfo = self.escape_metadata(fileinfo)
         if "modified" in fileinfo:
             info += _("Modified")
             if self.time_24:
@@ -481,16 +508,20 @@ class Panel(ScreenPanel):
             info += (
                 _("Estimated Time") + f": <b>{self.format_time(fileinfo['estimated_time'])}</b>\n"
             )
-        if "job_id" in fileinfo:
-            history = self._screen.restApi.send_request(
-                f"server/history/job?uid={fileinfo['job_id']}"
-            )
-            if history and history["job"]["status"] == "completed":
-                info += (
-                    _("Last Duration")
-                    + f": <b>{self.format_time(history['job']['print_duration'])}</b>"
-                )
         return info
+
+    def set_last_duration(self, data, method, params, label, fileinfo_text):
+        if "error" in data or "result" not in data:
+            return
+        job = data["result"].get("job")
+        if job and job.get("status") == "completed":
+            duration = job.get("print_duration")
+            if duration:
+                label.set_markup(
+                    fileinfo_text
+                    + _("\nLast Duration")
+                    + f": <b>{self.format_time(duration)}</b>"
+                )
 
     def load_files(self, result, method, params):
         start = datetime.now()
@@ -520,7 +551,10 @@ class Panel(ScreenPanel):
     def delete_from_list(self, path):
         logging.info(f"deleting {path}")
         for item in self.flowbox.get_children():
-            if item.get_path() in {path, f"gcodes/{path}"}:
+            item_path = item.get_path()
+            if item.get_is_dir():
+                item_path = strip_gcodes_root(item_path)
+            if item_path == path:
                 logging.info("found removing")
                 self.flowbox.remove(item)
                 return True
@@ -535,9 +569,9 @@ class Panel(ScreenPanel):
         if self.cur_directory != os.path.dirname(path):
             return
         if action in {"create_dir", "move_dir"}:
-            item.update({"path": path, "dirname": os.path.split(item["path"])[1]})
+            item = {**item, "path": path, "dirname": os.path.split(item["path"])[1]}
         else:
-            item.update({"path": path, "filename": os.path.split(item["path"])[1]})
+            item = {**item, "path": path, "filename": os.path.split(item["path"])[1]}
         fbchild = self.create_item(item)
         if fbchild:
             self.flowbox.add(fbchild)
@@ -551,10 +585,8 @@ class Panel(ScreenPanel):
         elif action == "delete_file":
             self.delete_from_list(data["item"]["path"])
         elif action == "delete_dir":
-            self.delete_from_list(os.path.join("gcodes", data["item"]["path"]))
+            self.delete_from_list(data["item"]["path"])
         elif action in {"modify_file", "move_file", "move_dir"}:
-            if "path" in data["item"] and data["item"]["path"].startswith("gcodes/"):
-                data["item"]["path"] = data["item"]["path"][7:]
             self.add_item_from_callback(action, data)
 
     def _refresh_files(self, *args):

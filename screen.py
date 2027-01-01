@@ -3,7 +3,6 @@
 import argparse
 import ast
 import gc
-import json
 import logging
 import os
 import pathlib
@@ -27,12 +26,12 @@ from ks_includes import functions
 from ks_includes.config import KlipperScreenConfig
 from ks_includes.files import KlippyFiles
 from ks_includes.KlippyGtk import KlippyGtk
-from ks_includes.KlippyRest import KlippyRest
 from ks_includes.KlippyUDS import KlippyUDS
 from ks_includes.KlippyWebsocket import KlippyWebsocket
 from ks_includes.notification_handler import NotificationHandler
 from ks_includes.printer import Printer
 from ks_includes.spoolman_api import SpoolmanAPI
+from ks_includes.theme_manager import ThemeManager
 from ks_includes.widgets.keyboard import Keyboard
 from ks_includes.widgets.lockscreen import LockScreen
 from ks_includes.widgets.prompts import Prompt
@@ -75,7 +74,6 @@ class KlipperScreen(Gtk.ApplicationWindow):
         self.files = None
         self.printer = None
         self.printers = None
-        self.restApi = None
         self._ws = None
 
         self.keyboard = None
@@ -150,16 +148,15 @@ class KlipperScreen(Gtk.ApplicationWindow):
         logging.info(f"Screen resolution: {self.width}x{self.height}")
         self.theme = self._config.get_main_config().get("theme")
         self.show_cursor = self._config.get_main_config().getboolean("show_cursor", fallback=False)
-        self.setup_gtk_settings()
-        self.style_provider = Gtk.CssProvider()
+        self.theme_manager = ThemeManager(self)
+        self.theme_manager.setup_gtk_settings()
         self.screensaver = ScreenSaver(self)
         self.lock_screen = LockScreen(self)
         self.gtk = KlippyGtk(self)
-        self.base_css = ""
-        self.load_base_styles()
+        self.theme_manager.load_base_styles()
         self.set_icon_from_file(os.path.join(klipperscreendir, "styles", "icon.svg"))
         self.base_panel = BasePanel(self)
-        self.change_theme(self.theme)
+        self.theme_manager.change_theme(self.theme)
         self.overlay = Gtk.Overlay()
         self.add(self.overlay)
         self.overlay.add_overlay(self.base_panel.main_grid)
@@ -201,6 +198,7 @@ class KlipperScreen(Gtk.ApplicationWindow):
         autolock = self._config.get_main_config().getint("autolock_timeout", fallback=0)
         self.lock_screen.set_autolock_timeout(autolock)
         self.log_notification("KlipperScreen Started", 1)
+        self._load_addons()
         self.initial_connection()
         if self._config.get_main_config().getboolean("start_locked", False):
             self.lock_screen.lock(None)
@@ -292,13 +290,20 @@ class KlipperScreen(Gtk.ApplicationWindow):
         is_uds = moonraker_host.startswith(("/", "~"))
         rest_host = "localhost" if is_uds else moonraker_host
 
-        self.restApi = KlippyRest(
-            rest_host,
-            self.printers[ind][name]["moonraker_port"],
-            self.printers[ind][name]["moonraker_api_key"],
-            self.printers[ind][name]["moonraker_path"],
-            self.printers[ind][name]["moonraker_ssl"],
+        moonraker_port = self.printers[ind][name]["moonraker_port"]
+        moonraker_path = self.printers[ind][name]["moonraker_path"]
+        moonraker_ssl = self.printers[ind][name]["moonraker_ssl"]
+        if moonraker_ssl is None:
+            moonraker_ssl = int(moonraker_port) in {443, 7130}
+
+        self.moonraker_endpoint = (
+            f"{'https' if moonraker_ssl else 'http'}://{rest_host}:{moonraker_port}"
         )
+        if moonraker_path:
+            self.moonraker_endpoint += f"/{moonraker_path}"
+        self.moonraker_api_key = self.printers[ind][name]["moonraker_api_key"]
+        if self.moonraker_api_key == "False":
+            self.moonraker_api_key = ""
         self._notification_handler = NotificationHandler(self)
         self.state.printer_is_local = is_uds or moonraker_host in ("localhost", "127.0.0.1")
 
@@ -313,7 +318,6 @@ class KlipperScreen(Gtk.ApplicationWindow):
                 },
                 moonraker_host,
                 self.printers[ind][name]["moonraker_port"],
-                self.printers[ind][name]["moonraker_api_key"],
                 self.printers[ind][name]["moonraker_path"],
             )
         else:
@@ -326,7 +330,6 @@ class KlipperScreen(Gtk.ApplicationWindow):
                 },
                 moonraker_host,
                 self.printers[ind][name]["moonraker_port"],
-                self.printers[ind][name]["moonraker_api_key"],
                 self.printers[ind][name]["moonraker_path"],
                 self.printers[ind][name]["moonraker_ssl"],
             )
@@ -344,7 +347,7 @@ class KlipperScreen(Gtk.ApplicationWindow):
         requested_updates = {
             "objects": {
                 "bed_mesh": ["profile_name", "mesh_max", "mesh_min", "probed_matrix", "profiles"],
-                "configfile": ["config", "warnings"],
+                "configfile": ["config", "warnings", "save_config_pending"],
                 "display_status": ["progress", "message"],
                 "fan": ["speed"],
                 "gcode_move": [
@@ -404,6 +407,8 @@ class KlipperScreen(Gtk.ApplicationWindow):
             requested_updates["objects"][h] = ["target", "temperature", "power"]
         for t in self.printer.get_temp_sensors():
             requested_updates["objects"][t] = ["temperature"]
+        for t in self.printer.get_z_thermal_adjust():
+            requested_updates["objects"][t] = ["temperature"]
         for f in self.printer.get_temp_fans():
             requested_updates["objects"][f] = ["target", "temperature"]
         for f in self.printer.get_fans():
@@ -444,7 +449,7 @@ class KlipperScreen(Gtk.ApplicationWindow):
                     self._menu_go_back(home=True)
                 else:
                     self._remove_all_panels()
-                    for dialog in self.dialogs:
+                    for dialog in list(self.dialogs):
                         self.gtk.remove_dialog(dialog)
             else:
                 self._remove_current_panel()
@@ -545,6 +550,7 @@ class KlipperScreen(Gtk.ApplicationWindow):
             halign=Gtk.Align.CENTER,
             width_request=int(self.width * 0.9),
         )
+        popup.set_modal(False)
         popup.get_style_context().add_class("message_popup_popover")
         if monospace: # Happy Hare added
             popup.get_style_context().add_class("mmu_unicode_mono")
@@ -572,6 +578,7 @@ class KlipperScreen(Gtk.ApplicationWindow):
         if self.popup_message is None:
             return False
         self.popup_message.popdown()
+        self.popup_message.destroy()
         if self.popup_timeout is not None:
             GLib.source_remove(self.popup_timeout)
             self.popup_timeout = None
@@ -630,87 +637,8 @@ class KlipperScreen(Gtk.ApplicationWindow):
         # noinspection PyUnreachableCode
         self._ws.send_method("machine.services.restart", {"service": "KlipperScreen"})  # Fallback
 
-    def setup_gtk_settings(self):
-        settings = Gtk.Settings.get_default()
-        settings.set_property("gtk-theme-name", "Adwaita")
-        settings.set_property("gtk-application-prefer-dark-theme", False)
-
-    def load_base_styles(self):
-        base_conf_path = os.path.join(klipperscreendir, "styles", "base.conf")
-        with open(base_conf_path) as f:
-            self.style_options = json.load(f)
-        self.gtk.color_list = self.style_options["graph_colors"]
-        base_css_path = os.path.join(klipperscreendir, "styles", "base.css")
-        self.base_css = pathlib.Path(base_css_path).read_text()
-        self.base_css = self.base_css.replace("KS_FONT_SIZE", f"{self.gtk.font_size}")
-        self.base_css = self.customize_graph_colors(self.base_css)
-
-        self.style_provider.load_from_data(self.base_css.encode())
-        Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(), self.style_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-        )
-
-    def load_custom_theme(self, theme_name):
-        theme_dir = os.path.join(klipperscreendir, "styles", theme_name)
-        theme_css_path = os.path.join(theme_dir, "style.css")
-        theme_conf_path = os.path.join(theme_dir, "style.conf")
-
-        theme_css = ""
-        theme_options = {}
-
-        if os.path.exists(theme_css_path):
-            theme_css = pathlib.Path(theme_css_path).read_text()
-
-        if os.path.exists(theme_conf_path):
-            try:
-                with open(theme_conf_path) as f:
-                    theme_options = json.load(f)
-            except Exception as e:
-                logging.error(
-                    f"Unable to parse custom template conf file:\n{e}\n\n{traceback.format_exc()}"
-                )
-
-        return theme_css, theme_options
-
-    def customize_graph_colors(self, css_data):
-        for category, category_data in self.style_options["graph_colors"].items():
-            for i, color in enumerate(category_data["colors"], start=0):
-                if category == "extruder":
-                    class_name = (
-                        f".graph_label_{category}{i}" if i > 0 else f".graph_label_{category}"
-                    )
-                elif category == "bed":
-                    class_name = f".graph_label_heater_{category}"
-                else:
-                    class_name = f".graph_label_{category}_{i + 1}"
-                css_data += f"\n{class_name} {{ border-left-color: #{color} }}"
-        return css_data
-
-    def update_style_provider(self, theme_css):
-        css_data = self.customize_graph_colors(theme_css)
-        css_data = self.base_css + css_data
-        screen = Gdk.Screen.get_default()
-        if self.style_provider:
-            Gtk.StyleContext.remove_provider_for_screen(screen, self.style_provider)
-        self.style_provider = Gtk.CssProvider()
-        self.style_provider.load_from_data(css_data.encode())
-        Gtk.StyleContext.add_provider_for_screen(
-            screen, self.style_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-        )
-
     def change_theme(self, theme_name=None):
-        if not theme_name:
-            theme_name = self._config.get_main_config().get("theme")
-        self.gtk.update_themedir(theme_name)
-        theme_css, theme_options = self.load_custom_theme(theme_name)
-        self.style_options.update(theme_options)
-        self.gtk.color_list = self.style_options["graph_colors"]
-        self.update_style_provider(theme_css)
-        self.reload_icon_theme()
-
-    def reload_icon_theme(self):
-        self.panels_reinit = list(self.panels)
-        self.base_panel.reload_icons()
+        self.theme_manager.change_theme(theme_name)
 
     def _go_to_submenu(self, widget, name):
         logging.info(f"#### Go to submenu {name}")
@@ -734,27 +662,36 @@ class KlipperScreen(Gtk.ApplicationWindow):
     def _remove_all_panels(self):
         logging.debug("Removing all panels")
         while len(self._cur_panels) > 0:
-            self._remove_current_panel()
+            self._remove_current_panel(prompt_save=False)
             del self._cur_panels[-1]
         self._cur_panels.clear()
         self.screensaver.close()
         gc.collect()
 
-    def _remove_current_panel(self):
+    def _remove_current_panel(self, prompt_save=True):
         if not self._cur_panels:
             return
-        if hasattr(self.panels[self._cur_panels[-1]], "deactivate"):
-            self.panels[self._cur_panels[-1]].deactivate()
-        self.base_panel.remove(self.panels[self._cur_panels[-1]].content)
+        panel = self.panels[self._cur_panels[-1]]
+        if prompt_save and panel.defer_save_config_prompt:
+            self.prompt_save_config()
+        if hasattr(panel, "deactivate"):
+            panel.deactivate()
+        self.base_panel.remove(panel.content)
 
-    def _menu_go_back(self, widget=None, home=False):
+    def _menu_go_back(self, widget=None, home=False, prompt_save=True):
         logging.info(f"#### Menu go {'home' if home else 'back'}")
         self.remove_keyboard()
+        if len(self._cur_panels) <= 1:
+            return
+        deferred = False
         while len(self._cur_panels) > 1:
-            self._remove_current_panel()
+            deferred = deferred or self.panels[self._cur_panels[-1]].defer_save_config_prompt
+            self._remove_current_panel(prompt_save=False)
             del self._cur_panels[-1]
             if not home:
                 break
+        if prompt_save and deferred:
+            self.prompt_save_config()
         self.attach_panel(self._cur_panels[-1])
 
     def _menu_go_to(self, widget, panel_name, title): # Happy Hare added
@@ -886,10 +823,9 @@ class KlipperScreen(Gtk.ApplicationWindow):
                 self.blanking_time = abs(int(time))
             except Exception as exc:
                 logging.exception(exc)
+        self.screensaver.reset_timeout()
         if self.use_dpms and not self.wayland:
             self.set_dpms_timeout()
-        else:
-            self.screensaver.reset_timeout()
         logging.debug(f"Blanking timeout: {time}")
 
     def show_printer_select(self, widget=None):
@@ -900,7 +836,7 @@ class KlipperScreen(Gtk.ApplicationWindow):
 
     def socket_connected(self):
         self.printer_initializing(_("Moonraker Connected"))
-        self._ws.api.identify_client(functions.get_software_version(), self._ws.api_key)
+        self._ws.api.identify_client(functions.get_software_version(), self.moonraker_api_key)
         self.state.reinit_count = 0
         self.state.klippy_retry_count = 0
         self.last_error = ""
@@ -976,6 +912,7 @@ class KlipperScreen(Gtk.ApplicationWindow):
             self.show_panel("extrude")
 
     def state_printing(self):
+        self.base_panel.close_update_dialog(force=True)
         #self.screensaver.close() # Happy Hare
         if self._config.get_main_config().get("sticky_panel", None): return # Happy Hare
         if self.prompt is not None: return # Happy Hare
@@ -1052,6 +989,9 @@ class KlipperScreen(Gtk.ApplicationWindow):
         self.spoolman_api.get_active_spool_id(lambda result: self.set_active_spool_details(result))
 
     def set_active_spool_details(self, spool_id=None):
+        if spool_id is None:
+            self._apply_spool_data(None, None)
+            return
         self.spoolman_api.get_spool_details(spool_id, lambda r: self._apply_spool_data(spool_id, r))
 
     def _apply_spool_data(self, spool_id, result):
@@ -1081,9 +1021,81 @@ class KlipperScreen(Gtk.ApplicationWindow):
             key = key.strip()
             value = value.strip()
             params = {key: ast.literal_eval(value)}
+            if key == "panel_name":
+                # panel_name is the key into self.panels; an arbitrary value
+                # from a macro would grow it without bound. Reject it.
+                logging.warning("Ignoring panel_name in ks_show action for panel '%s'", panel)
+                return
             self.show_panel(panel, **params)
         else:
             self.show_panel(*action)
+
+    def _load_addons(self):
+        """Import each addons/<name> once at startup and call init(screen).
+
+        process_update only reaches the panel on screen, so an add-on has
+        nowhere else to run. Moonraker is deliberately not connected yet:
+        this is where an add-on registers, before the first update arrives.
+
+        Off unless enable_addons is set, since this runs code that did not
+        come from this project. A broken one must never stop KlipperScreen
+        starting, and must not fail quietly either -- this screen usually
+        has no keyboard and nobody reads the log.
+        """
+        if not self._config.get_main_config().getboolean("enable_addons", False):
+            return
+
+        import importlib
+        import types
+
+        addon_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "addons")
+        if not os.path.isdir(addon_dir):
+            return
+
+        # A private parent package rather than sys.path: addons/json.py becomes
+        # ks_addons.json and cannot shadow the standard library. Giving it a
+        # __path__ lets import_module take a single file or a package directory
+        # alike, so relative imports inside a package work normally.
+        parent = types.ModuleType("ks_addons")
+        parent.__path__ = [addon_dir]
+        sys.modules["ks_addons"] = parent
+
+        names = sorted(
+            {
+                entry[:-3] if entry.endswith(".py") else entry
+                for entry in os.listdir(addon_dir)
+                if not entry.startswith("_")
+                and (
+                    entry.endswith(".py")
+                    or os.path.isfile(os.path.join(addon_dir, entry, "__init__.py"))
+                )
+            }
+        )
+        loaded, failed = [], []
+        for name in names:
+            try:
+                init = getattr(importlib.import_module(f"ks_addons.{name}"), "init", None)
+                if callable(init):
+                    init(self)
+                # Recorded even without init(): it has still run.
+                loaded.append(name)
+                logging.info(f"Addon loaded: {name}")
+            except Exception:
+                failed.append(name)
+                logging.exception(f"Failed to load addon {name}")
+        if loaded:
+            self.log_notification(
+                ngettext("Add-on loaded", "Add-ons loaded", len(loaded)) + f": {', '.join(loaded)}",
+                1,
+            )
+        if failed:
+            # One popup for all: each call closes the last. It logs the
+            # notification itself, so this is one call and not two.
+            self.show_popup_message(
+                ngettext("Add-on failed to load", "Add-ons failed to load", len(failed))
+                + f": {', '.join(failed)}",
+                3,
+            )
 
     def process_update(self, *args):
         self.base_panel.process_update(*args)
@@ -1114,7 +1126,7 @@ class KlipperScreen(Gtk.ApplicationWindow):
         zoffset = float(offset[2]) if offset else 0
         if zoffset != 0:
             sign = "+" if zoffset > 0 else "-"
-            msg = f"Apply {sign}{abs(zoffset)} offset?"
+            msg = f"Apply {sign}{abs(zoffset):.3f} offset?"
             zlabel = Gtk.Label(label=msg, hexpand=True, vexpand=True, wrap=True)
             zlabel.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
             grid.attach(zlabel, 0, 1, 2, 1)
@@ -1145,7 +1157,7 @@ class KlipperScreen(Gtk.ApplicationWindow):
             self._ws.api.gcode_script("Z_OFFSET_APPLY_ENDSTOP")
             self._ws.api.gcode_script("SAVE_CONFIG")
 
-    def _confirm_send_action(self, widget, text, method, params=None):
+    def _confirm_send_action(self, widget, text, method, params=None, on_confirm=None):
         buttons = [
             {"name": _("Accept"), "response": Gtk.ResponseType.OK, "style": "dialog-info"},
             {"name": _("Cancel"), "response": Gtk.ResponseType.CANCEL, "style": "dialog-error"},
@@ -1172,13 +1184,34 @@ class KlipperScreen(Gtk.ApplicationWindow):
         if self.confirm is not None:
             self.gtk.remove_dialog(self.confirm)
         self.confirm = self.gtk.Dialog(
-            "KlipperScreen", buttons, label, self._confirm_send_action_response, method, params
+            "KlipperScreen",
+            buttons,
+            label,
+            self._confirm_send_action_response,
+            method,
+            params,
+            on_confirm,
         )
 
-    def _confirm_send_action_response(self, dialog, response_id, method, params):
+    def prompt_save_config(self):
+        """Ask to save pending config changes, unless printing."""
+        if not self.printer or not self.printer.save_config_pending:
+            return
+        if self.printer.state != "ready":
+            return
+        self._confirm_send_action(
+            None,
+            _("Save configuration?") + "\n\n" + _("Klipper will reboot"),
+            "printer.gcode.script",
+            {"script": "SAVE_CONFIG"},
+        )
+
+    def _confirm_send_action_response(self, dialog, response_id, method, params, on_confirm=None):
         self.gtk.remove_dialog(dialog)
         if response_id == Gtk.ResponseType.OK:
             self._send_action(None, method, params)
+            if on_confirm is not None:
+                on_confirm()
 
     def _send_action(self, widget, method, params):
         logging.info(f"{method}: {params}")
@@ -1223,9 +1256,13 @@ class KlipperScreen(Gtk.ApplicationWindow):
         if not self._ws:
             return
         devs = self.search_power_devices(devices)
+        if not devs:
+            return
         if on:
+            self.log_notification(_("Powering on:") + f" {devices}")
             self._ws.api.power_device_on(devs)
         else:
+            self.log_notification(_("Powering off:") + f" {devices}")
             self._ws.api.power_device_off(devs)
 
     def _init_printer(self, msg, go_to_splash=False):
@@ -1293,17 +1330,24 @@ class KlipperScreen(Gtk.ApplicationWindow):
             self.show_popup_message(popup, level)
         if "power" in self.server_info["components"]:
             self._ws.api.get_power_devices(self.set_power_devices)
+        else:
+            self.init_klipper()
         if "webcam" in self.server_info["components"]:
             self._ws.api.list_webcams(self.set_cameras)
         if "spoolman" in self.server_info["components"]:
             self.printer.enable_spoolman()
-        self.init_klipper()
 
     def set_power_devices(self, data, method, params):
-        self.printer.configure_power_devices(data["result"])
-        screen_on_devices = self._config.get_main_config().get("screen_on_devices", "")
-        if screen_on_devices:
-            self.power_devices(widget=None, devices=screen_on_devices, on=True)
+        if "error" in data:
+            logging.error(
+                f"Error getting power devices: {data['error'].get('message', 'Unknown error')}"
+            )
+        else:
+            self.printer.configure_power_devices(data["result"])
+            screen_on_devices = self._config.get_main_config().get("screen_on_devices", "")
+            if screen_on_devices:
+                self.power_devices(widget=None, devices=screen_on_devices, on=True)
+        self.init_klipper()
 
     def set_cameras(self, data, method, params):
         self.printer.configure_cameras(data["result"]["webcams"])
@@ -1556,8 +1600,6 @@ class KlipperScreen(Gtk.ApplicationWindow):
     def _key_press_event(self, widget, event):
         keyval_name = Gdk.keyval_name(event.keyval)
         if keyval_name == "Escape":
-            self._menu_go_back(home=True)
-        elif keyval_name == "BackSpace" and len(self._cur_panels) > 1 and self.keyboard is None:
             self.base_panel.back()
 
     def update_size(self, *args):
@@ -1608,6 +1650,9 @@ class KlipperScreenApplication(Gtk.Application):
 
     @staticmethod
     def _on_destroy(win):
+        if win.check_dpms_timeout is not None:
+            GLib.source_remove(win.check_dpms_timeout)
+            win.check_dpms_timeout = None
         win.gtk.shutdown()
 
 

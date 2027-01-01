@@ -7,6 +7,10 @@ KSENV="${KLIPPERSCREEN_VENV:-${HOME}/.KlipperScreen-env}"
 XSERVER="xinit xinput x11-xserver-utils xserver-xorg-input-evdev xserver-xorg-input-libinput xserver-xorg-legacy xserver-xorg-video-fbdev"
 CAGE="cage seatd"
 WESTON="weston seatd"
+
+# Older Moonraker update managers extract literal PKGLIST assignments.
+PKGLIST="gir1.2-nm-1.0"
+
 PYGOBJECT="libgirepository1.0-dev gcc libcairo2-dev pkg-config python3-dev gir1.2-gtk-3.0"
 MISC="librsvg2-common libopenjp2-7 libdbus-glib-1-dev autoconf python3-venv"
 OPTIONAL="fonts-nanum fonts-ipafont libmpv-dev"
@@ -33,6 +37,9 @@ echo_ok ()
 
 install_graphical_backend()
 {
+  local interactive=0
+  [ -z "$BACKEND" ] && interactive=1
+
   while true; do
     if [ -z "$BACKEND" ]; then
       echo_text ""
@@ -43,29 +50,98 @@ install_graphical_backend()
       echo_ok "Press enter to install X11/Xserver"
       read -r -e -p "Backend X11 or Wayland (cage)? [X/w]" BACKEND
     fi
+
     if [[ "$BACKEND" =~ ^[wW]$ ]]; then
-        echo_text "Installing Cage"
-        if sudo apt install -y $CAGE; then
+      if [ "$interactive" -eq 1 ]; then
+        echo_text ""
+        echo_text "Choose a Wayland compositor to install"
+        echo_text ""
+        echo_text "Cage is the most lightweight option"
+        echo_text "Weston is easier to rotate"
+        echo_text "None means you will provide the compositor yourself"
+        echo_text ""
+        echo_ok "Press enter to install Cage"
+        read -r -e -p "Cage, Weston or None (C/w/n)? [C]" COMPOSITOR
+      fi
+
+      case "$COMPOSITOR" in
+        w|W|weston)
+          echo_text "Installing Weston"
+          if sudo apt install -y $WESTON; then
+            echo_ok "Installed Weston"
+            BACKEND="W"
+            break
+          else
+            echo_error "Installation of Weston dependencies failed ($WESTON)"
+            exit 1
+          fi
+          ;;
+        n|N|none)
+          echo_ok "No Wayland compositor will be installed"
+          BACKEND="W"
+          START=0
+          COMPOSITOR_NONE=1
+          break
+          ;;
+        *)
+          echo_text "Installing Cage"
+          if sudo apt install -y $CAGE; then
             echo_ok "Installed Cage"
             BACKEND="W"
             break
-        else
+          else
             echo_error "Installation of Cage dependencies failed ($CAGE)"
             exit 1
-        fi
+          fi
+          ;;
+      esac
+    else
+      echo_text "Installing Xserver"
+      if sudo apt install -y $XSERVER; then
+        echo_ok "Installed X"
+        update_x11
+        BACKEND="X"
+        break
       else
-        echo_text "Installing Xserver"
-        if sudo apt install -y $XSERVER; then
-            echo_ok "Installed X"
-            update_x11
-            BACKEND="X"
-            break
+        echo_error "Installation of X-server dependencies failed ($XSERVER)"
+        exit 1
+      fi
+    fi
+  done
+}
+
+check_virtual_terminal()
+{
+    echo_text "Checking for working virtual terminal"
+
+    local service_file="/etc/systemd/system/KlipperScreen.service"
+
+    if [ ! -f "$service_file" ]; then
+        echo_error "The service file '$service_file' doesn't exist"
+        exit 1
+    fi
+
+    if [ -e /sys/class/tty/tty7 ] && [ -c /dev/tty7 ]; then
+        MISC+=" kbd"
+        echo_ok "Virtual terminal is available"
+    else
+        echo_text "No usable virtual terminal detected, disabling related configuration"
+        if sudo sed -i \
+            -e '/^ConditionPathExists=/s/^/#/' \
+            -e '/^ExecStartPost=/s/^/#/' \
+            -e '/^UtmpIdentifier=/s/^/#/' \
+            -e '/^UtmpMode=/s/^/#/' \
+            -e '/^TTYPath=/s/^/#/' \
+            -e '/^TTYReset=/s/^/#/' \
+            -e '/^TTYVHangup=/s/^/#/' \
+            -e '/^TTYVTDisallocate=/s/^/#/' \
+            "$service_file"; then
+            echo_ok "Disabled VT-related configuration"
         else
-            echo_error "Installation of X-server dependencies failed ($XSERVER)"
+            echo_error "Failed to disable VT-related configuration in '$service_file'"
             exit 1
         fi
     fi
-  done
 }
 
 install_packages()
@@ -94,6 +170,9 @@ install_packages()
     else
         echo_error "Installation of PyGobject dependencies failed ($PYGOBJECT)"
         exit 1
+    fi
+    if ! sudo apt install -y $PKGLIST; then
+        echo_error "WARNING: libnm bindings could not be installed. The async sdbus fallback remains available."
     fi
     if sudo apt install -y $MISC; then
         echo_ok "Installed Misc packages"
@@ -136,21 +215,22 @@ create_virtualenv()
 
     if [[ "$(uname -m)" =~ armv[67]l ]]; then
         echo_text "Using armv[67]l! Adding piwheels.org as extra index..."
-        pip --disable-pip-version-check install --extra-index-url https://www.piwheels.org/simple -r ${KSPATH}/scripts/KlipperScreen-requirements.txt
+        pip --disable-pip-version-check install --extra-index-url https://www.piwheels.org/simple -r "${KSPATH}/scripts/KlipperScreen-requirements.txt"
     else
-        pip --disable-pip-version-check install -r ${KSPATH}/scripts/KlipperScreen-requirements.txt
+        pip --disable-pip-version-check install -r "${KSPATH}/scripts/KlipperScreen-requirements.txt"
     fi
-    if [ $? -gt 0 ]; then
-        echo_error "Error: pip install exited with status code $?"
+    pip_status=$?
+    if [ "$pip_status" -gt 0 ]; then
+        echo_error "Error: pip install exited with status code $pip_status"
         echo_text "Trying again with new tools..."
         sudo apt install -y build-essential cmake libsystemd-dev
         if [[ "$(uname -m)" =~ armv[67]l ]]; then
             echo_text "Adding piwheels.org as extra index..."
             pip install --extra-index-url https://www.piwheels.org/simple --upgrade pip setuptools
-            pip install --extra-index-url https://www.piwheels.org/simple -r ${KSPATH}/scripts/KlipperScreen-requirements.txt --prefer-binary
+            pip install --extra-index-url https://www.piwheels.org/simple -r "${KSPATH}/scripts/KlipperScreen-requirements.txt" --prefer-binary
         else
             pip install --upgrade pip setuptools
-            pip install -r ${KSPATH}/scripts/KlipperScreen-requirements.txt --prefer-binary
+            pip install -r "${KSPATH}/scripts/KlipperScreen-requirements.txt" --prefer-binary
         fi
         if [ $? -gt 0 ]; then
             echo_error "Unable to install dependencies, aborting install."
@@ -295,6 +375,16 @@ start_KlipperScreen()
 
 install_network_manager()
 {
+    if command -v nmcli >/dev/null 2>&1; then
+        if systemctl is-active NetworkManager >/dev/null 2>&1; then
+            echo_ok "NetworkManager is installed and in use"
+        else
+            echo_error "NetworkManager is installed but not active"
+            echo_error "The network panel may not work"
+        fi
+        return
+    fi
+
     if [ -z "$NETWORK" ]; then
         echo "Press enter for default (Yes)"
         read -r -e -p "Install NetworkManager for the network panel [Y/n]" NETWORK
@@ -342,6 +432,7 @@ if [[ $SERVICE =~ ^[nN]$ ]]; then
 else
     install_graphical_backend
     install_systemd_service
+    check_virtual_terminal
     if [ -z "$START" ]; then
         START=1
     fi
@@ -356,6 +447,12 @@ add_desktop_file
 install_network_manager
 if [ -z "$START" ] || [ "$START" -eq 0 ]; then
     echo_ok "KlipperScreen was installed"
+    if [ "${COMPOSITOR_NONE:-0}" = "1" ]; then
+        echo_error "WARNING: No Wayland compositor was installed."
+        echo_text "KlipperScreen will not start until you install one."
+        echo_ok "seatd is needed too, or an equivalent if you prefer."
+        echo_text "Then reboot the system."
+    fi
 else
     start_KlipperScreen
 fi

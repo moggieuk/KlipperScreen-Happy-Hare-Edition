@@ -3,7 +3,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from datetime import datetime
 
-from gi.repository import Gtk, Pango
+from gi.repository import GLib, Gtk, Pango
 
 from ks_includes.screen_panel import ScreenPanel
 from ks_includes.widgets.keypad import Keypad
@@ -73,7 +73,7 @@ class Panel(ScreenPanel):
 
         title_box.pack_start(icon, False, False, 0)
         title = Gtk.Label(halign=Gtk.Align.START, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR)
-        title.set_markup(f"<big><b>{self._get_display_name()}</b></big>")
+        title.set_markup(f"<big><b>{GLib.markup_escape_text(self._get_display_name())}</b></big>")
         title_box.pack_start(title, False, False, 0)
 
         buttons = self._build_measurement_details_box()
@@ -264,21 +264,14 @@ class Panel(ScreenPanel):
 
         comment = _("Comment") + ": " + (getattr(self.spool, "comment", None) or "-")
         comment_lbl = Gtk.Label(label=comment, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR)
-        comment_lbl.set_alignment(0.0, 0.0)
+        comment_lbl.props.xalign = 0.0
+        comment_lbl.props.yalign = 0.0
         comment_area = self._gtk.ScrolledWindow()
         comment_area.add(comment_lbl)
         info_box.pack_start(comment_area, True, True, 0)
 
         box.pack_start(info_box, True, True, 0)
         return box
-
-    @staticmethod
-    def _format_entry_weight(value):
-        if value is None:
-            return ""
-        if float(value).is_integer():
-            return str(int(value))
-        return f"{value:.2f}".rstrip("0").rstrip(".")
 
     def _submit_entry(self, value):
         if self.spool is None:
@@ -305,9 +298,6 @@ class Panel(ScreenPanel):
     def _get_update_payload(self):
         value = self._pending_update_value
         if self.selected_weight_mode == "measured":
-            empty_spool_weight = self._get_empty_spool_weight() or 0
-            if empty_spool_weight:
-                value -= empty_spool_weight
             return {"remaining_weight": value}
         elif self.selected_weight_mode == "remaining":
             return {"remaining_weight": value}

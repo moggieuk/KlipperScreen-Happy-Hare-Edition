@@ -34,10 +34,9 @@ class Prompt:
             self.text = ""
             self.buttons = []
             return
-        elif data.startswith("prompt_text"): # Happy Hare modified to allow multiple text lines (per spec)
-            if not self.text == "":
-                self.text += "\n\n"
-            self.text += data.replace("prompt_text ", "")
+        elif data.startswith("prompt_text"):
+            text = data[len("prompt_text") :].lstrip()
+            self.text = f"{self.text}\n{text}" if self.text else text
             return
         elif data.startswith("prompt_button "):
             data = data.replace("prompt_button ", "")

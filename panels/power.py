@@ -3,7 +3,7 @@ import logging
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, Pango
+from gi.repository import GLib, Gtk, Pango
 
 from ks_includes.screen_panel import ScreenPanel
 
@@ -26,6 +26,8 @@ class Panel(ScreenPanel):
         self.content.add(scroll)
 
     def activate(self):
+        if not self.devices:
+            self.load_power_devices()
         devices = self._printer.get_power_devices()
         for x in devices:
             self.devices[x]["switch"].disconnect_by_func(self.on_switch)
@@ -42,7 +44,7 @@ class Panel(ScreenPanel):
             wrap=True,
             wrap_mode=Pango.WrapMode.WORD_CHAR,
         )
-        name.set_markup(f"<big><b>{device}</b></big>")
+        name.set_markup(f"<big><b>{GLib.markup_escape_text(device)}</b></big>")
         switch = Gtk.Switch(
             hexpand=False,
             active=(self._printer.get_power_device_status(device) == "on"),

@@ -62,7 +62,7 @@ class KlippyGtk:
         self.width = width
         self.height = height
         self.ultra_tall = (height / width) >= 3
-        self.font_ratio = [28, 42] if vertical_mode else [40, 27]
+        self.font_ratio = [30, 42] if vertical_mode else [40, 27]
         self.font_size = min(width / self.font_ratio[0], height / self.font_ratio[1])
         self.img_scale = self.font_size * 2
         self.button_image_scale = 1.38
@@ -74,9 +74,9 @@ class KlippyGtk:
             self.img_scale *= 0.7
             self.bsidescale = 0.7
         elif self.font_size_type == "extralarge":
-            self.font_size *= 1.05
+            self.font_size *= 1.03
             self.img_scale *= 0.7
-            self.bsidescale = 1.0
+            self.bsidescale = 0.8
         elif self.font_size_type == "large":
             self.font_size *= 1.025
             self.img_scale *= 0.85
@@ -198,11 +198,23 @@ class KlippyGtk:
             return
 
         def _load():
-            response = self.screen.restApi.get_thumbnail_stream(resource)
-            if response is False:
+            import requests
+
+            url = f"{self.screen.moonraker_endpoint}/server/files/gcodes/{resource}"
+            headers = (
+                {"x-api-key": self.screen.moonraker_api_key}
+                if self.screen.moonraker_api_key
+                else {}
+            )
+            try:
+                response = requests.get(url, headers=headers, timeout=3)
+                response.raise_for_status()
+                data = response.content
+            except Exception as e:
+                logging.error("Failed to load thumbnail: %s", e)
                 GLib.idle_add(callback, None)
                 return
-            stream = Gio.MemoryInputStream.new_from_data(response, None)
+            stream = Gio.MemoryInputStream.new_from_data(data, None)
             try:
                 pixbuf = GdkPixbuf.Pixbuf.new_from_stream_at_scale(
                     stream, int(width), int(height), True
@@ -345,7 +357,8 @@ class KlippyGtk:
         if not isinstance(dialog, Gtk.Dialog):
             logging.error(f"Invalid dialog: {dialog}")
             return
-        if self.screen.state.updating:
+        if self.screen.state.updating and dialog == self.screen.base_panel.update_dialog:
+            # Only the update dialog is protected while an update is running
             return
         if dialog == self.screen.confirm:
             self.screen.confirm = None

@@ -2,6 +2,7 @@ import ctypes
 import logging
 import logging.handlers
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -91,6 +92,18 @@ def parse_bool(value):
     return value.lower() == "true"
 
 
+def natural_sort_key(name):
+    """Sort key that compares numbers in a name by value, so extruder2 sorts before extruder10."""
+    return [int(part) if part.isdecimal() else part for part in re.split(r"(\d+)", name)]
+
+
+def pad_number(value, width, decimals=0):
+    """Format a number right-aligned in a field whose rendered width does not depend
+    on how many digits it has."""
+    # U+2007 FIGURE SPACE is as wide as a digit; an ASCII space is narrower in proportional fonts
+    return f"{value:{width}.{decimals}f}".replace(" ", " ")
+
+
 def patch_threading_excepthook():
     """Installs our exception handler into the threading modules Thread object
     Inspired by https://bugs.python.org/issue1230540
@@ -124,9 +137,6 @@ class KlipperScreenLoggingHandler(logging.handlers.RotatingFileHandler):
             "py_ver": f"Python version: {sys.version_info.major}.{sys.version_info.minor}",
         }
         self.log_start()
-
-    def set_rollover_info(self, name, item):
-        self.rollover_info[name] = item
 
     def doRollover(self):
         super(KlipperScreenLoggingHandler, self).doRollover()
@@ -167,7 +177,7 @@ def setup_logging(log_file):
         listener = logging.handlers.QueueListener(queue, stdout_hdlr)
     listener.start()
 
-    def logging_exception_handler(ex_type, value, tb, thread_identifier=None):
+    def logging_exception_handler(ex_type, value, tb):
         logging.exception(
             f"Uncaught exception {ex_type}: {value}\n"
             + "\n".join([str(x) for x in [*traceback.format_tb(tb)]])

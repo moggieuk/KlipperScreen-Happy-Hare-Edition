@@ -320,6 +320,7 @@ class FakePrinter:
         self.cameras = []
         self.sensors = None
         self.active_spool_id = None
+        self.has_mmu = False  # Happy Hare
         self._build()
 
     def _build(self):
@@ -643,7 +644,7 @@ class FakeScreen:
         self.theme = theme
         self.windowed = False
         self.state = FakeState()
-        self._cur_panels = []
+        self._cur_panels = ["main_menu"]  # Happy Hare: show_mmu_shortcut needs a current panel
         self.panels = {}
         self._config = config or FakeConfig(
             width=width, height=height, font_size=font_size, theme=theme
@@ -704,6 +705,9 @@ class FakeScreen:
     # but the attribute must exist at construction time) ---
     def _menu_go_back(self, *args, **kwargs):
         return False
+
+    def _menu_go_to(self, *args, **kwargs):  # Happy Hare
+        pass
 
     def show_printer_select(self, *args, **kwargs):
         return None
